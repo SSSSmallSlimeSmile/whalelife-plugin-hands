@@ -386,22 +386,18 @@ export async function apply(ctx: Context) {
   };
 
   /** 逐文件上报证据：宿主据此决定「本轮文件」里给不给这一行。 */
-  const reportVerified = (session: any, item: Planned, verdict: Verdict) => {
-    try {
-      if (typeof session?.evidence !== "function") return;
-      if (verdict.state === "failed" || !verdict.after) {
-        session.evidence({ kind: "file_write", path: item.abs, read_back: "failed",
-          verify: "failed", detail: verdict.detail ?? "断言未通过",
-          ...(verdict.after?.exists && item.contains.length + item.absent.length <= 8 &&
-            [...item.contains, ...item.absent].every(value => value.length <= 160)
-            ? { assertions: { contains: item.contains, absent: item.absent } } : {}) });
-        return;
-      }
-      session.evidence({ kind: "file_write", path: item.abs,
-        bytes: verdict.after.bytes, sha256: verdict.after.sha256,
-        read_back: "ok", verify: verdict.state,
-        ...(verdict.detail ? { detail: verdict.detail } : {}) });
-    } catch { /* 证据上报失败不能改写工具结果 */ }
+  const evidenceFor = (item: Planned, verdict: Verdict): any => {
+    if (verdict.state === "failed" || !verdict.after) {
+      return { kind: "file_write", path: item.abs, read_back: "failed",
+        verify: "failed", detail: verdict.detail ?? "断言未通过",
+        ...(verdict.after?.exists && item.contains.length + item.absent.length <= 8 &&
+          [...item.contains, ...item.absent].every(value => value.length <= 160)
+          ? { assertions: { contains: item.contains, absent: item.absent } } : {}) };
+    }
+    return { kind: "file_write", path: item.abs,
+      bytes: verdict.after.bytes, sha256: verdict.after.sha256,
+      read_back: "ok", verify: verdict.state,
+      ...(verdict.detail ? { detail: verdict.detail } : {}) };
   };
 
   ctx.tools.register({
@@ -504,7 +500,15 @@ export async function apply(ctx: Context) {
     }),
   });
 
-  ctx.tools.register({
+  // hands_write 走临时回执：正文只当轮可见，历史留回执；错误也必须回 {content, receipt}。
+  const writeSafely = <A, S>(fn: (args: A, session: S) => Promise<unknown>) => async (args: A, session: S): Promise<any> => {
+    try { return await fn(args, session); }
+    catch (error: any) {
+      const message = String(error?.message ?? error);
+      return { content: `错误：${message}`, receipt: { tool: "hands_write", ok: false, error: message.slice(0, 200) } };
+    }
+  };
+  ctx.tools.registerTransient({
     name: "hands_write",
     description:
       "写文本文件，自动建父目录。append 为 true 时追加，否则覆盖。" +
@@ -524,7 +528,7 @@ export async function apply(ctx: Context) {
       required: ["path", "content"],
     },
     danger: "full",
-    run: safe(async (args: any, session: any) => {
+    run: writeSafely(async (args: any, session: any) => {
       const file = guard(String(args?.path ?? ""), "写文件");
       await mkdir(dirname(file), { recursive: true });
       const append = Boolean(args?.append);
@@ -564,18 +568,18 @@ export async function apply(ctx: Context) {
         evidence = { kind: "file_write", path: file, read_back: "failed", verify: "failed",
           error: String(error?.code ?? error?.message ?? "回读失败") };
       }
-      // 上报失败不能改写工具本身的结果，这里只如实标一句。
-      let reported = "unsupported";
-      try {
-        if (typeof session?.evidence === "function") { session.evidence(evidence); reported = "sent"; }
-      } catch { reported = "failed"; }
       const info = await stat(file);
       const backupNote = backup
         ? `\n原文件已备份：${backup.path}（${backup.bytes} 字节，sha256 ${backup.sha256.slice(0, 12)}…）`
         : "";
+      // 证据随回执回给宿主，由宿主盖章后记账；插件不再往 session 上挂函数。
+      const receipt: any = { tool: "hands_write", ok: evidence.read_back === "ok", path: file,
+        ...(typeof evidence.bytes === "number" ? { bytes: evidence.bytes } : {}),
+        ...(typeof evidence.sha256 === "string" ? { sha256: evidence.sha256 } : {}),
+        verify: evidence.verify, evidence: [evidence] };
       if (evidence.read_back === "ok")
-        return `已写入 ${file}（${info.size} 字节，回读一致，证据 ${reported}）${backupNote}`;
-      return `写入后回读失败：${file}（磁盘上 ${info.size} 字节，证据 ${reported}）。这条结果不能当作写入成功。${backupNote}`;
+        return { content: `已写入 ${file}（${info.size} 字节，回读一致）${backupNote}`, receipt };
+      return { content: `写入后回读失败：${file}（磁盘上 ${info.size} 字节）。这条结果不能当作写入成功。${backupNote}`, receipt };
     }),
   });
 
@@ -583,7 +587,7 @@ export async function apply(ctx: Context) {
    * 文件核验：把 planned 里每一项跑一遍，返回要拼进输出的那几行。
    * hands_run 与 hands_node 共用这一份，两边的判据不会漂。
    */
-  async function verifySection(planned: Planned[], baselines: Map<string, Snapshot>, session: any): Promise<string[]> {
+  async function verifySection(planned: Planned[], baselines: Map<string, Snapshot>, sink: any[]): Promise<string[]> {
     if (!planned.length) return [];
     const lines: string[] = [];
     const counts = { changed: 0, unchanged: 0, failed: 0 };
@@ -593,13 +597,13 @@ export async function apply(ctx: Context) {
       else if (verdict.state === "unchanged") counts.unchanged += 1;
       else counts.failed += 1;
       lines.push(verdict.line);
-      reportVerified(session, item, verdict);
+      sink.push(evidenceFor(item, verdict));
     }
     const head = `--- 文件核验 --- 已验证变化 ${counts.changed}，已满足无变化 ${counts.unchanged}，验证失败 ${counts.failed}`;
     return counts.failed ? [head, ...lines, "文件核验未通过：这次不能算全部完成。"] : [head, ...lines];
   }
 
-  const runHands = async (args: any, session: any) => {
+  const runHands = async (args: any, session: any, sink: any[] = []) => {
     const command = String(args?.command ?? "").trim();
     if (!command) throw new Error("command 不能为空");
     const lowered = command.toLowerCase();
@@ -634,7 +638,7 @@ export async function apply(ctx: Context) {
           : "调用提示：这条命令里嵌了 powershell -Command，双引号内的 $ 会被外层先展开。结果对不上就改成直接写 PowerShell 脚本。",
       );
     }
-    head.push(...(await verifySection(planned, baselines, session)));
+    head.push(...(await verifySection(planned, baselines, sink)));
 
     const text = [
       ...head,
@@ -679,7 +683,7 @@ export async function apply(ctx: Context) {
     danger: "full",
     run: async (args: any, session: any) => {
       try {
-        return await runHands(args, session);
+        return await runHands(args, session, []);
       } catch (error: any) {
         return `错误：${error?.message ?? String(error)}`;
       }
@@ -699,10 +703,11 @@ export async function apply(ctx: Context) {
       "命令输出只在本次回复内可见，长期记忆里只留一条极简回执（退出码、核验计数、耗时）。",
     run: async (args: any, session: any) => {
       const started = Date.now();
+      const evidenceList: any[] = [];
       let text: string;
       let ok = true;
       try {
-        text = await runHands(args, session);
+        text = await runHands(args, session, evidenceList);
         ok = !/^退出码 [1-9]/.test(text);
       } catch (error: any) {
         text = `错误：${error?.message ?? String(error)}`;
@@ -728,6 +733,7 @@ export async function apply(ctx: Context) {
           failed: Number(verify[3]),
         };
       }
+      if (evidenceList.length) receipt.evidence = evidenceList.slice(0, 32);
       return { content: text, receipt };
     },
   };
@@ -735,7 +741,7 @@ export async function apply(ctx: Context) {
   if (transientOn) ctx.tools.registerTransient(runTransient);
   else ctx.tools.register(runTool);
 
-  const runNodeScript = async (args: any, session: any) => {
+  const runNodeScript = async (args: any, session: any, sink: any[] = []) => {
     const script = String(args?.script ?? "");
     if (!script.trim()) throw new Error("script 不能为空");
     const lowered = script.toLowerCase();
@@ -755,7 +761,7 @@ export async function apply(ctx: Context) {
 
     const head: string[] = [`退出码 ${r.code}`];
     if (r.timeout) head.push("超时被终止：超过了 timeout_ms，这次的结果不完整。");
-    head.push(...(await verifySection(planned, baselines, session)));
+    head.push(...(await verifySection(planned, baselines, sink)));
 
     return [
       ...head,
@@ -798,7 +804,7 @@ export async function apply(ctx: Context) {
     danger: "full",
     run: async (args: any, session: any) => {
       try {
-        return await runNodeScript(args, session);
+        return await runNodeScript(args, session, []);
       } catch (error: any) {
         return `错误：${error?.message ?? String(error)}`;
       }
@@ -813,10 +819,11 @@ export async function apply(ctx: Context) {
       "脚本正文与输出只在本次回复内可见，长期记忆里只留一条极简回执（退出码、核验计数、耗时）。",
     run: async (args: any, session: any) => {
       const started = Date.now();
+      const evidenceList: any[] = [];
       let text: string;
       let ok = true;
       try {
-        text = await runNodeScript(args, session);
+        text = await runNodeScript(args, session, evidenceList);
         ok = !/^退出码 [1-9]/.test(text);
       } catch (error: any) {
         text = `错误：${error?.message ?? String(error)}`;
