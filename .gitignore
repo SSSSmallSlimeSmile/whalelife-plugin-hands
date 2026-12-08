@@ -1,0 +1,5 @@
+data/
+.tmp/
+*.bak
+*.bak-*
+*.bak2-*
