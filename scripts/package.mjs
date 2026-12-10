@@ -21,7 +21,7 @@ import { createGzip } from 'node:zlib';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = resolve(process.argv[2] ?? join(root, 'dist'));
-const DROP_DIRS = new Set(['data', '.tmp', 'scripts', '.git', 'node_modules', '.artifacts']);
+const DROP_DIRS = new Set(['data', '.tmp', 'scripts', 'test', 'docs', '.git', 'node_modules', '.artifacts']);
 
 function keep(rel) {
   const parts = rel.split('/');
