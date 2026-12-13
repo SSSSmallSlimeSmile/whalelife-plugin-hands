@@ -19,7 +19,7 @@
 
 `index.ts` 里 `../../core/context.ts` 按这个位置解析，别挪。
 
-环境：Windows。`hands_run` 优先用 PowerShell 7 的 `pwsh.exe`（找不到 MSI 固定路径就交给 PATH），启动失败（ENOENT / EACCES / EPERM）自动回退 `powershell.exe` 重跑一次；`HANDS_SHELL=powershell` 可强制回退到 5.1。其余工具跨平台；插件 API `1.x`；`depends` 为空。
+环境：Windows。`hands_run` 走 PowerShell 7 的 `pwsh.exe`（先看 MSI 固定路径，找不到交给 PATH），启动失败（ENOENT / EACCES / EPERM）自动回退 `powershell.exe` 重跑一次。`启动WhaleLife.bat` 里设了 `HANDS_SHELL=pwsh`，固定走 7，不再自动回退——pwsh 起不来时 `hands_run` 直接失败并说明原因；删掉那行或改成 `HANDS_SHELL=powershell` 可恢复回退。其余工具跨平台；插件 API `1.x`；`depends` 为空。
 
 ## 配置
 
