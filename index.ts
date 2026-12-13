@@ -13,6 +13,7 @@ import { resolve, dirname, isAbsolute, sep, join, basename } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 
 const DEFAULTS = {
   roots: [], // 留空表示未配置：回落到宿主自己的工作目录，不把作者机器路径写进包里
@@ -82,6 +83,27 @@ function decodeOutput(buf: Buffer | undefined): string {
 }
 
 /**
+ * 用哪个 PowerShell：装了 7（pwsh）就用它，没有退回 5.1。
+ * 只探一次，进程内缓存；HANDS_SHELL=powershell 可以强制回退。
+ * 探到路径不等于跑得起来（MSIX 的执行别名可能被关掉），
+ * 所以真起不来时在 execFile 回调里退回 5.1 重跑一次。
+ */
+let shellPick: string | null = null;
+function shellCommand(): string {
+  if (shellPick) return shellPick;
+  const force = String(process.env.HANDS_SHELL ?? "").trim().toLowerCase();
+  if (force) return (shellPick = force.endsWith(".exe") ? force : `${force}.exe`);
+  // 优先 7：MSI 装在固定路径，先看那儿；找不到就交给 PATH 解析 pwsh.exe。
+  // MSIX 版的执行别名是个重解析点，existsSync 探不到（要么 0 字节、要么没权限），
+  // 所以不能靠存在性判断，只能真起一次，起不来再退回 5.1（见 execFile 回调里的回退）。
+  const msi = join(process.env.ProgramFiles ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
+  try {
+    if (existsSync(msi)) return (shellPick = msi);
+  } catch { /* 探不到就当没有 */ }
+  return (shellPick = "pwsh.exe");
+}
+
+/**
  * 把脚本落成临时 .ps1，用 -File 执行。
  *
  * 为什么不再用 -Command：execFile 传的是参数数组，但 PowerShell 收到 -Command 后
@@ -129,14 +151,21 @@ async function runShell(command: string, cwd: string, timeout: number, signal?: 
     return { code: 1, stdout: "", stderr: `写临时脚本失败：${String(error?.message ?? error)}` };
   }
   return await new Promise<{ code: number; stdout: string; stderr: string }>((ok) => {
+    const fallbackCodes = ["ENOENT", "EACCES", "EPERM"];
     let child: any;
     try {
       child = execFile(
-        "powershell.exe",
+        shellCommand(),
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file],
         { cwd, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: "buffer" },
         (err, stdout, stderr) => {
           cleanup();
+          if (err && fallbackCodes.includes(String((err as any).code)) && shellCommand() !== "powershell.exe") {
+            // pwsh 的路径探到了但起不来（执行别名被关、MSIX 被卸），退回 5.1 重跑一次
+            shellPick = "powershell.exe";
+            void runShell(command, cwd, timeout, undefined, prelude).then(ok);
+            return;
+          }
           const code = err && typeof (err as any).code === "number" ? (err as any).code : err ? 1 : 0;
           ok({
             code,
