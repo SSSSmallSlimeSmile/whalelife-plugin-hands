@@ -883,8 +883,4 @@ export async function apply(ctx: Context) {
 
   if (transientOn) ctx.tools.registerTransient(nodeTransient);
   else ctx.tools.register(nodeTool);
-
-  ctx.effect(() => () => {
-    ctx.logger.info("hands 已清理");
-  });
 }
