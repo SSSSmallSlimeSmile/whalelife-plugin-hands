@@ -8,16 +8,22 @@
 
 ## 装
 
-宿主启动时自动扫 `plugins/hands/`。要手动装，就把 `index.ts` 和 `plugin.yaml` 放进去，然后在「插件管理」里启用。
+宿主启动时自动扫 `plugins/hands/`。从商店装，或手动把这几个文件放进 `plugins/hands/`，然后在「插件管理」里启用：
 
 ```text
 <宿主目录>/plugins/hands/
-├── plugin.yaml
-├── index.ts
-└── data/            # 首次运行自动创建
+├── plugin.yaml          # 清单
+├── index.ts             # 五个工具
+├── ui.ts                # 设置页（/plugins/hands/）
+├── batch-wrapper.ps1    # 批处理用的 PowerShell 包装脚本
+├── README.md
+├── LICENSE
+└── data/                # 首次运行自动创建（config.json、backups/）
 ```
 
-`index.ts` 里 `../../core/context.ts` 按这个位置解析，别挪。
+`index.ts` 里 `../../core/context.ts` 按这个位置解析，别挪；`batch-wrapper.ps1` 也要跟 `index.ts` 放同一层（它按相对路径找它）。
+
+`docs/使用手.md` 是给人看的用法说明，`test/` 是五份自测脚本——都在仓库里，不随包发。
 
 环境：Windows。`hands_run` 走 PowerShell 7 的 `pwsh.exe`（先看 MSI 固定路径，找不到交给 PATH），启动失败（ENOENT / EACCES / EPERM）自动回退 `powershell.exe` 重跑一次。`启动WhaleLife.bat` 里设了 `HANDS_SHELL=pwsh`，固定走 7，不再自动回退——pwsh 起不来时 `hands_run` 直接失败并说明原因；删掉那行或改成 `HANDS_SHELL=powershell` 可恢复回退。其余工具跨平台；插件 API `1.x`；`depends` 为空。
 
@@ -29,7 +35,11 @@
 {
   "roots": ["D:\\我的工作区"],
   "timeout_ms": 60000,
-  "max_output_chars": 20000
+  "max_output_chars": 20000,
+  "max_batch": 200,
+  "batch_output_chars": 60000,
+  "transient_output": true,
+  "backup_keep_days": 30
 }
 ```
 
@@ -84,7 +94,7 @@ hands_run({
 
 ## 设置页
 
-`/plugins/hands/`（插件管理 → 手）。页面能改的：沙箱权限三档、允许操作的根目录、命令超时、单条输出上限、一批最多几条、整批输出预算、禁止项、备份保留天数、`transient_output`。
+`/plugins/hands/`（插件管理 → 手）。页面用宿主的宽版布局，最底下「保存」写进 `data/config.json`。能改的：沙箱权限三档、允许操作的根目录、命令超时、单条输出上限、一批最多几条、整批输出预算、禁止项、备份保留天数、`transient_output`。
 
 **沙箱权限**是三档滑块：`只工作目录`（roots 留空）/ `指定目录`（自己列）/ `不限`（roots 写 `*`）。它不是操作系统沙箱——只是把「手」检查的路径参数限制在列出的目录里；PowerShell、node 真能到哪儿，这条路管不住。切到「不限」会弹一次确认，服务端也要求带 `confirm_unrestricted: true` 才认。
 
@@ -157,7 +167,7 @@ node test/hibernation.mjs # 休眠：待重载期间保持常驻
 
 `smoke` 覆盖列目录、读、越界拒绝、变量符不展开、中文不乱码、失败命令非零退出、禁止项拦截、写、写后核验、回执不抄正文、覆盖前留副本、`expected_sha256` 不符拒写与相符放行。`boundary` 覆盖头部格式、中间读、offset 越界、等于总行数、空文件、不存在、负数与小数 offset、`limit` 0、`depth` 超限标注。
 
-两份都在仓库里，不随 `.wlpkg.gz` 发。
+这几份都在仓库里，不随 `.wlpkg.gz` 发。
 
 ## 许可
 
