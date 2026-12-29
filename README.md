@@ -42,6 +42,8 @@
 | `backup_max_bytes` | `1073741824` | 副本目录总量上限，超了从最旧的删 |
 | `encoding_prelude` | `false` | 设 `true` 时每条命令前加控制台 UTF-8 两行 |
 | `transient_output` | `true` | 命令输出只当轮可见，长期记忆只留极简回执 |
+| `max_batch` | `200` | `hands_run` 一次 `commands[]` 最多几条（1–500） |
+| `batch_output_chars` | `60000` | 批处理整批输出预算（2000–400000）；失败的输出优先保留 |
 | `deny_patterns` | 见源码 | 命中即拒的命令片段，如 `format `、`diskpart`、`reg delete` |
 
 写进去的键覆盖默认值，没写的沿用默认。
@@ -53,10 +55,40 @@
 | `hands_list` | 列目录，`depth` 上限 3；超过按 3 处理并在末尾标注 | safe |
 | `hands_read` | 按行读文本；头部写「第 a–b 行，共 N 行」，越界报错，空文件与不存在分开报 | safe |
 | `hands_write` | 写或追加文本，自动建父目录；覆盖前留副本，可带 `expected_sha256` 比对 | ask |
-| `hands_run` | 跑 PowerShell 脚本，可带 `verify_files` 写后核验；输出只当轮可见 | 危险 |
+| `hands_run` | 跑 PowerShell 脚本，可带 `verify_files` 写后核验；传 `commands[]` 一次跑一批，逐条给退出码；输出只当轮可见 | 危险 |
 | `hands_node` | 跑 node 脚本（`.mjs`，可用 `import` 与顶层 `await`）；可带 `verify_files`；输出只当轮可见 | 危险 |
 
 `verify_files` 是「说写好了」的唯一凭据：命令跑完回读文件，逐条报哪个字面量在、哪个不在。没有这个回执，只能报「命令执行过，文件未验证」。
+
+## 批处理：`hands_run({ commands: [...] })`
+
+一次调用只起一个 PowerShell，按顺序跑一批命令——省掉每条各起一次进程的固定开销（一次约 1.7 秒）。
+
+```jsonc
+hands_run({
+  commands: ["git status --short", "node --test tests/x.test.ts"],
+  stop_on_error: false,          // 可选，默认 false：跑完为止；true 则第一条失败就停
+  cwd: "K:\\WhaleLife\\whalelife", // 可选，每条命令都在这个目录里跑
+  timeout_ms: 600000,            // 整批共用
+  verify_files: [...]            // 整批跑完统一核验一次
+})
+```
+
+- `commands` 与 `command` 二选一；最多 `max_batch` 条（默认 200）
+- 每条命令一个独立 runspace：一条里的 `exit`、`throw`、语法错，不会把后面的带下水
+- 回执里逐条给摘要行：`[2/5] ✓ 退出码 0 · 40ms · 输出 1.2k`；失败的行标 ✗，把 stderr 留在前面
+- `exit_codes` 与输入等长；没跑到的填 `null`。`exit N` 在 runspace 里拿不到退出码，只能标成「已 exit」，不瞎判成 0
+- 整批输出超 `batch_output_chars` 就截：先保证摘要和失败的正文，剩下的按剩余额度从头尾留
+- **整批预检**：任何一条命中 `deny_patterns`，整批都不执行（不是跑到第 10 条才发现第 11 条违规）
+- 变量互相隔离，但 `$env:` 和已加载模块会跨条泄漏（同一个进程）；每条跑完会 `Set-Location` 回 cwd
+
+## 设置页
+
+`/plugins/hands/`（插件管理 → 手）。页面能改的：沙箱权限三档、允许操作的根目录、命令超时、单条输出上限、一批最多几条、整批输出预算、禁止项、备份保留天数、`transient_output`。
+
+**沙箱权限**是三档滑块：`只工作目录`（roots 留空）/ `指定目录`（自己列）/ `不限`（roots 写 `*`）。它不是操作系统沙箱——只是把「手」检查的路径参数限制在列出的目录里；PowerShell、node 真能到哪儿，这条路管不住。切到「不限」会弹一次确认，服务端也要求带 `confirm_unrestricted: true` 才认。
+
+**`transient_output` 改了要 reload hands 才生效**——工具注册方式变了，签名会对不上。保存后页面会提示待重载；这期间插件保持常驻，别让它睡过去再叫醒（签名漂移会被隔离）。
 
 ## 边界
 
@@ -114,9 +146,14 @@
 两份脚本不过宿主，直接加载插件本体：
 
 ```text
-node test/smoke.mjs      # 主体功能
-node test/boundary.mjs   # 读文件的边界与报错
+node test/smoke.mjs       # 主体功能
+node test/boundary.mjs    # 读文件的边界与报错
+node test/batch.mjs       # 批处理：退出码、预算、截断、异常
+node test/settings.mjs    # 设置页提交处理：校验、通配确认、重载开关
+node test/hibernation.mjs # 休眠：待重载期间保持常驻
 ```
+
+要在插件目录里跑（`cd plugins/hands && node test/smoke.mjs`）——测试用当前目录当允许根目录。
 
 `smoke` 覆盖列目录、读、越界拒绝、变量符不展开、中文不乱码、失败命令非零退出、禁止项拦截、写、写后核验、回执不抄正文、覆盖前留副本、`expected_sha256` 不符拒写与相符放行。`boundary` 覆盖头部格式、中间读、offset 越界、等于总行数、空文件、不存在、负数与小数 offset、`limit` 0、`depth` 超限标注。
 

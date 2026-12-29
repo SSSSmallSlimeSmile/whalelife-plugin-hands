@@ -1,3 +1,7 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
 /*! WhaleLife「手」插件：跑命令、读写文件、列目录。
  * 只调用公开接口；所有异常在本插件内收口，绝不向宿主抛出——
  * 宿主的 worker 包装器把工具异常视为插件故障，会直接撤销全部工具入口。
@@ -6,18 +10,18 @@
  *  hands_write 覆盖已有文件前先留副本（30 天 / 1 GiB 上限），并支持
  *     expected_sha256 做版本比对——对不上就拒写，不静默盖掉别人的改动。
  */
-import type { Context } from "../../core/context.ts";
+import type { Context } from "whalelife";
 import { execFile } from "node:child_process";
 import { readFile, writeFile, mkdir, readdir, stat, unlink } from "node:fs/promises";
-import { resolve, dirname, isAbsolute, sep, join, basename } from "node:path";
+import { resolve, dirname, isAbsolute, sep, join, basename, parse } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { renderHandsPage } from "./ui.ts";
+import { createReadStream, existsSync } from "node:fs";
+import { renderHandsPage, sandboxModeOf } from "./ui.ts";
 
 const DEFAULTS = {
-  roots: [], // 留空表示未配置：回落到宿主自己的工作目录，不把作者机器路径写进包里
+  roots: [] as string[], // 留空表示未配置：回落到宿主自己的工作目录，不把作者机器路径写进包里
   timeout_ms: 60_000,
   max_output_chars: 20_000,
   backup_keep_days: 30,
@@ -37,11 +41,15 @@ const DEFAULTS = {
 type Config = typeof DEFAULTS;
 
 function norm(p: string): string {
-  return resolve(p).replace(/[\\/]+$/, "");
+  const full = resolve(p);
+  // 盘根 C:\ 不能退化为相对当前目录的 C:。
+  return full === parse(full).root ? full : full.replace(/[\\/]+$/, "");
 }
 
+const isUnrestricted = (r: string) => ["*", "\\", "/"].includes(r.trim());
+
 function inside(target: string, roots: string[]): string | null {
-  if (roots.map((r) => String(r).trim()).some((r) => r === "*" || r === "\\" || r === "/")) {
+  if (roots.some(isUnrestricted)) {
     return norm(target);
   }
   const t = norm(target).toLowerCase();
@@ -56,9 +64,11 @@ function inside(target: string, roots: string[]): string | null {
 
 function trim(text: string, max: number): string {
   if (text.length <= max) return text;
-  const head = text.slice(0, Math.floor(max * 0.6));
-  const tail = text.slice(-Math.floor(max * 0.3));
-  return `${head}\n\n…… 中间省略 ${text.length - head.length - tail.length} 字符 ……\n\n${tail}`;
+  if (max < 64) return max > 0 ? "…".slice(0, max) : "";
+  let h = Math.floor(max * 0.6), t = Math.min(Math.floor(max * 0.3), max - h - 32);
+  if (/[\uD800-\uDBFF]/.test(text[h - 1])) h--;
+  if (t && /[\uDC00-\uDFFF]/.test(text[text.length - t])) t--;
+  return text.slice(0, h) + "\n…… 中间省略 " + (text.length - h - t) + " 字符 ……\n" + text.slice(text.length - t);
 }
 
 function tryDecode(buf: Buffer, label: string): string | null {
@@ -186,90 +196,97 @@ async function runShell(command: string, cwd: string, timeout: number, signal?: 
   });
 }
 
-type BatchItem = {
-  i: number; code: number | null; ok: boolean | null; exited?: boolean; state?: string;
-  ms?: number; out?: string; err?: string; had_errors?: boolean; skipped?: boolean; missing?: boolean;
-};
+type BatchItem =
+  | { i: number; skipped: true }
+  | { i: number; skipped?: false; code: number; ok: boolean; ms: number; size: number; out: string; err: string };
 
-/**
- * 一批命令：一个 PowerShell 进程里按顺序跑，每条命令在各自的 runspace 里
- * （exit 只结束它自己；语法错误用 [scriptblock]::Create 兜住，不崩整批）。
- * 包装脚本是 batch-wrapper.ps1，占位符在这里填；每条结果走 result.jsonl 回传，
- * 不回读到 stdout，免得被命令自己的输出搅在一起。
- */
+async function readBatchResults(file: string, count: number, itemMax: number, totalMax: number) {
+  const map = new Map<number, BatchItem>();
+  const prefix = "##HANDSITEM##";
+  const stream = createReadStream(file, { encoding: "utf8" });
+  let pending = "";
+  let invalid = false;
+  // 包装器按序写入。成功和失败各保留至多一批正文（加最后跨界的那一条），
+  // 避免先攒满 500 条大输出才截断。最终分配时再统一扣摘要和核验。
+  const remaining = { success: totalMax, failure: totalMax };
+  let previous = -1;
+  try {
+    for await (const chunk of stream) {
+      const lines = (pending + chunk).split("\n");
+      pending = lines.pop()!;
+      if (pending.length > 2_000_000) throw Error("结果行过长");
+      for (const line of lines) {
+        try {
+          if (!line.startsWith(prefix)) throw Error();
+          const it = JSON.parse(line.slice(prefix.length));
+          if (!Number.isInteger(it.i) || it.i <= previous || it.i >= count) throw Error();
+          if (it.skipped === true) {
+            map.set(it.i, { i: it.i, skipped: true });
+            previous = it.i;
+            continue;
+          }
+          if (it.skipped !== undefined || !Number.isInteger(it.code)
+            || it.ok !== (it.code === 0) || !Number.isFinite(it.ms)
+            || typeof it.out !== "string" || typeof it.err !== "string") throw Error();
+          const { i, code, ok, ms, out, err } = it;
+          const size = out.length + err.length;
+          const group = ok ? "success" : "failure";
+          const keep = remaining[group] > 0;
+          remaining[group] -= Math.min(size, itemMax);
+          map.set(i, { i, code, ok, ms, size, out: keep ? out : "", err: keep ? err : "" });
+          previous = i;
+        } catch { invalid = true; }
+      }
+    }
+  } catch { invalid = true; }
+  // 换行是提交标志。即使末行碰巧能解析成 JSON，也不能据此声称执行成功。
+  return { map, invalid: invalid || !!pending || map.size !== count };
+}
+
 async function runShellBatch(
   commands: string[], cwd: string, timeout: number, signal: AbortSignal | undefined,
-  perItemMax: number, stopOnError: boolean, prelude: boolean,
-): Promise<{ map: Map<number, BatchItem>; code: number; stderr: string }> {
-  const stamp = randomBytes(8).toString("hex");
-  const itemsFile = join(tmpdir(), `hands-${stamp}.items.json`);
-  const resultFile = join(tmpdir(), `hands-${stamp}.result.jsonl`);
-  const scriptFile = join(tmpdir(), `hands-${stamp}.batch.ps1`);
-  const cleanup = () => { for (const f of [itemsFile, resultFile, scriptFile]) unlink(f).catch(() => {}); };
+  perItemMax: number, totalMax: number, stopOnError: boolean, prelude: boolean,
+) {
+  const deadline = performance.now() + timeout;
+  const script = join(tmpdir(), `hands-${randomBytes(16).toString("hex")}.batch.ps1`);
+  const result = script + ".result.jsonl";
   const wrapper = join(dirname(fileURLToPath(import.meta.url)), "batch-wrapper.ps1");
+  const launch = (exe: string, remaining: number) => new Promise<{ startFailed: boolean; error: string }>((done) => {
+    const child = execFile(exe, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
+      { cwd, timeout: remaining, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: "buffer" },
+      (err, _stdout, stderr) => {
+        signal?.removeEventListener("abort", cancel);
+        const detail = decodeOutput(stderr);
+        const startFailed = !child.pid && ["ENOENT", "EACCES", "EPERM"].includes(String(err?.code));
+        const reason = signal?.aborted ? "整批已取消" : err?.killed && err.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+          ? `整批超时（${timeout}ms）` : err ? `批处理进程异常（${err.code ?? err.signal}）` : "";
+        done({ startFailed, error: [reason, detail].filter(Boolean).join("\n") });
+      });
+    function cancel() { child.kill(); }
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
   try {
     const tpl = (await readFile(wrapper, "utf8")).replace(/^\uFEFF/, "");
-    if (!tpl.includes("__ITEMS_FILE__")) throw new Error("batch-wrapper.ps1 缺占位符");
-    const preludeText = prelude
-      ? "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$OutputEncoding = [Text.Encoding]::UTF8" : "";
-    const esc = (v: string) => v.replace(/'/g, "''");
-    // 用 replaceAll：占位符在脚本头部注释里也出现过一次，replace 只换第一处就会漏掉真正的赋值。
-    const body = tpl
-      .replaceAll("__PRELUDE__", () => preludeText)
-      .replaceAll("__PER_ITEM_MAX__", String(Math.max(200, Math.floor(perItemMax))))
-      .replaceAll("__ITEMS_FILE__", () => esc(itemsFile))
-      .replaceAll("__RESULT_FILE__", () => esc(resultFile))
-      .replaceAll("__BIN_DIR__", () => esc(join(dirname(fileURLToPath(import.meta.url)), "bin")))
-      .replaceAll("__STOP_ON_ERROR__", stopOnError ? "1" : "0");
-    await writeFile(itemsFile, JSON.stringify(commands), "utf8");
-    await writeFile(scriptFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(body, "utf8")]));
-  } catch (error: any) {
-    cleanup();
-    throw new Error(`准备批处理脚本失败：${String(error?.message ?? error)}`);
-  }
-  const readResults = async (): Promise<Map<number, BatchItem>> => {
-    const map = new Map<number, BatchItem>();
-    try {
-      const text = await readFile(resultFile, "utf8");
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.startsWith("##HANDSITEM##")) continue;
-        try {
-          const o = JSON.parse(line.slice("##HANDSITEM##".length));
-          if (o && typeof o.i === "number" && o.i >= 0) map.set(o.i, o as BatchItem);
-        } catch { /* 半行就丢这一条，其余照收 */ }
-      }
-    } catch { /* 没有结果文件：按 missing 处理 */ }
-    return map;
-  };
-  return await new Promise((ok) => {
-    const fallbackCodes = ["ENOENT", "EACCES", "EPERM"];
-    let child: any;
-    try {
-      child = execFile(
-        shellCommand(),
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptFile],
-        { cwd, timeout, windowsHide: true, maxBuffer: 32 * 1024 * 1024, encoding: "buffer" },
-        (err, stdout, stderr) => {
-          const code = err && typeof (err as any).code === "number" ? (err as any).code : err ? 1 : 0;
-          if (err && fallbackCodes.includes(String((err as any).code)) && shellCommand() !== "powershell.exe") {
-            shellPick = "powershell.exe";
-            cleanup();
-            void runShellBatch(commands, cwd, timeout, undefined, perItemMax, stopOnError, prelude).then(ok);
-            return;
-          }
-          void readResults().then((map) => {
-            cleanup();
-            ok({ map, code, stderr: decodeOutput(stderr as unknown as Buffer) || String(err?.message ?? "") });
-          });
-        },
-      );
-    } catch (error: any) {
-      cleanup();
-      ok({ map: new Map(), code: 1, stderr: `启动 PowerShell 失败：${String(error?.message ?? error)}` });
-      return;
+    const request = { commands, cwd, max: perItemMax, stopOnError, prelude, binDir: join(dirname(wrapper), "bin") };
+    await writeFile(script + ".json", JSON.stringify(request), { flag: "wx" });
+    await writeFile(script, "\uFEFF" + tpl, { flag: "wx" });
+    let error = "";
+    for (;;) {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (signal?.aborted) { error = "整批已取消"; break; }
+      if (remaining <= 0) { error = "整批超时"; break; }
+      const exe = shellCommand();
+      const result = await launch(exe, remaining);
+      if (!result.startFailed || exe === "powershell.exe") { error = result.error; break; }
+      // 只在确认未启动时回退，保留取消信号和剩余时间。
+      shellPick = "powershell.exe";
     }
-    signal?.addEventListener("abort", () => { child.kill(); }, { once: true });
-  });
+    const { map, invalid } = await readBatchResults(result, commands.length, perItemMax, totalMax);
+    if (invalid && !error) error = "批处理结果缺失或损坏";
+    return { map, error };
+  } finally {
+    await Promise.all([script, script + ".json", script + ".item.ps1", result].map(f => unlink(f).catch(() => {})));
+  }
 }
 
 /**
@@ -631,7 +648,8 @@ export async function apply(ctx: Context) {
       return { content: `错误：${message}`, receipt: { tool: "hands_write", ok: false, error: message.slice(0, 200) } };
     }
   };
-  ctx.tools.registerTransient({
+  const transientCapable = typeof ctx.tools.registerTransient === "function";
+  if (transientCapable) ctx.tools.registerTransient({
     name: "hands_write",
     description:
       "写文本文件，自动建父目录。append 为 true 时追加，否则覆盖。" +
@@ -710,7 +728,7 @@ export async function apply(ctx: Context) {
    * 文件核验：把 planned 里每一项跑一遍，返回要拼进输出的那几行。
    * hands_run 与 hands_node 共用这一份，两边的判据不会漂。
    */
-  async function verifySection(planned: Planned[], baselines: Map<string, Snapshot>, sink: any[]): Promise<string[]> {
+  async function verifySection(planned: Planned[], baselines: Map<string, Snapshot>, sink: any[], meta?: RunMeta): Promise<string[]> {
     if (!planned.length) return [];
     const lines: string[] = [];
     const counts = { changed: 0, unchanged: 0, failed: 0 };
@@ -722,6 +740,7 @@ export async function apply(ctx: Context) {
       lines.push(verdict.line);
       sink.push(evidenceFor(item, verdict));
     }
+    if (meta) meta.verified = counts;
     const head = `--- 文件核验 --- 已验证变化 ${counts.changed}，已满足无变化 ${counts.unchanged}，验证失败 ${counts.failed}`;
     return counts.failed ? [head, ...lines, "文件核验未通过：这次不能算全部完成。"] : [head, ...lines];
   }
@@ -735,32 +754,26 @@ export async function apply(ctx: Context) {
 
   const fmtChars = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-  /** 一条命令的结果算不算过：ok 必须是 true，退出码若给出来必须是 0。 */
-  const itemPassed = (it: BatchItem | undefined): boolean => {
-    if (!it || it.skipped) return false;
-    if (it.ok !== true) return false;
-    if (typeof it.code === "number" && it.code !== 0) return false;
-    return true;
-  };
-
   /**
    * 一批命令（hands_run 的 commands）：所有校验都在执行之前做完，
    * 每条在各自的 runspace 里跑，结果走 result.jsonl 结构化回传。
    */
   const runHandsBatch = async (args: any, session: any, sink: any[], meta: RunMeta): Promise<string> => {
-    if (args?.command !== undefined && String(args.command ?? "").trim())
+    if (args?.command !== undefined)
       throw new Error("command 和 commands 只能给一个");
     const raw = args?.commands;
     if (!Array.isArray(raw)) throw new Error("commands 必须是字符串数组（与 command 二选一）");
-    const list = raw.map((v: any, i: number) => {
+    if (!raw.length) throw new Error("commands 不能是空数组");
+    const maxBatch = clampInt(cfg.max_batch, 1, 500, DEFAULTS.max_batch);
+    if (raw.length > maxBatch)
+      throw new Error(`commands 一次最多 ${maxBatch} 条，收到 ${raw.length} 条（可在手的设置页调整 max_batch）`);
+    if (args.stop_on_error !== undefined && typeof args.stop_on_error !== "boolean")
+      throw new Error("stop_on_error 必须是布尔值");
+    const list = Array.from(raw, (v: unknown, i: number) => {
       if (typeof v !== "string") throw new Error(`commands[${i}] 必须是字符串`);
       if (!v.trim()) throw new Error(`commands[${i}] 不能是空串`);
       return v;
     });
-    if (!list.length) throw new Error("commands 不能是空数组");
-    const maxBatch = Math.min(500, Math.max(1, Number(cfg.max_batch) || 200));
-    if (list.length > maxBatch)
-      throw new Error(`commands 一次最多 ${maxBatch} 条，收到 ${list.length} 条（改 data/config.json 的 max_batch）`);
     // 整批预检：任何一条命中禁止项就整批不跑，别跑到一半才发现。
     list.forEach((c, i) => {
       const lowered = c.toLowerCase();
@@ -768,7 +781,10 @@ export async function apply(ctx: Context) {
       if (blocked) throw new Error(`命令被拒绝：commands[${i}] 命中禁止项「${blocked}」（整批未执行）`);
     });
     const cwd = guard(String(args?.cwd ?? base), "执行目录");
-    const timeout = Math.min(Math.max(Number(args?.timeout_ms ?? cfg.timeout_ms), 1000), 600_000);
+    const timeout = clampInt(args?.timeout_ms ?? cfg.timeout_ms, 1000, 600_000, DEFAULTS.timeout_ms);
+    const itemMax = clampInt(cfg.max_output_chars, 500, 200_000, DEFAULTS.max_output_chars);
+    const totalMax = clampInt(cfg.batch_output_chars, 2000, 400_000, DEFAULTS.batch_output_chars);
+    const prelude = cfg.encoding_prelude !== false;
     const planned = planVerify(args?.verify_files, cwd);
     const baselines = new Map<string, Snapshot>();
     for (const item of planned) baselines.set(item.abs, await snapshot(item.abs));
@@ -777,77 +793,60 @@ export async function apply(ctx: Context) {
     const started = Date.now();
     const r = await runShellBatch(
       list, cwd, timeout, session?.signal ?? ctx.signal,
-      Number(cfg.max_output_chars) || 20000, stopOnError, cfg.encoding_prelude !== false,
+      itemMax, totalMax, stopOnError, prelude,
     );
     const ms = Date.now() - started;
 
     const items = list.map((_, i) => r.map.get(i));
-    const exitCodes: (number | null)[] = items.map((it) =>
-      it && !it.skipped && typeof it.code === "number" ? it.code : null);
+    const codes = items.map(it => it && !it.skipped ? it.code : null);
+    meta.exit_codes = codes;
+    meta.exit_code = codes.length === 1 ? codes[0] : null;
+    const verification = await verifySection(planned, baselines, sink, meta);
+    meta.ok = !r.error && codes.every(code => code === 0) && !meta.verified?.failed;
 
-    // 输出预算：失败的命令优先拿，剩下的按顺序；一条也拿不到就只留摘要行。
-    const allBody = (it: BatchItem | undefined) => {
-      if (!it || it.skipped) return "";
-      const parts: string[] = [];
-      if (it.out) parts.push(`--- stdout ---\n${it.out}`);
-      if (it.err) parts.push(`--- stderr ---\n${it.err}`);
-      return parts.join("\n");
-    };
-    let budget = Math.max(2000, Number(cfg.batch_output_chars) || 60_000);
-    const alloc = new Map<number, number>();
-    const order = [...list.keys()].sort((a, b) =>
-      Number(itemPassed(items[a])) - Number(itemPassed(items[b])) || a - b);
-    let cutOff = 0, trimmedCount = 0;
-    for (const i of order) {
-      const body = allBody(items[i]);
-      if (!body) continue;
-      if (budget <= 0) { alloc.set(i, -1); cutOff += 1; continue; }
-      const take = Math.min(body.length, budget);
-      alloc.set(i, take);
-      budget -= take;
-      if (take < body.length) trimmedCount += 1;
-    }
-
-    const lines: string[] = [];
-    const codesText = exitCodes.map((c) => (c === null ? "exit" : String(c))).join(", ");
-    lines.push(`命令 ${list.length} 条 · 退出码 [${codesText}] · 整批 ${ms}ms${stopOnError ? " · 遇错即停" : ""}`);
-
-    for (let i = 0; i < list.length; i += 1) {
-      const it = items[i];
+    const title = `命令 ${list.length} 条 · 退出码 [${codes.map(c => c ?? "null").join(", ")}] · 整批 ${ms}ms${stopOnError ? " · 遇错即停" : ""}`;
+    const summaries = items.map((it, i) => {
       const head = `[${i + 1}/${list.length}]`;
-      if (!it) { lines.push(`${head} 没拿到结果（超时、输出超限或进程被终止）`); continue; }
-      if (it.skipped) { lines.push(`${head} 未执行（前一条失败，stop_on_error 已停）`); continue; }
-      const msText = typeof it.ms === "number" ? ` · ${it.ms}ms` : "";
-      const exitText = typeof it.code === "number" ? `退出码 ${it.code}` : "已 exit（拿不到退出码）";
-      const mark = itemPassed(it) ? "✓" : "✗";
-      const body = allBody(it);
-      const take = alloc.get(i) ?? 0;
-      if (!body) { lines.push(`${head} ${mark} ${exitText}${msText}`); continue; }
-      if (take < 0) {
-        lines.push(`${head} ${mark} ${exitText}${msText} · 输出 ${fmtChars(body.length)}（总输出到上限，正文未给出）`);
+      if (!it) return `${head} 没拿到结果（执行状态未知）`;
+      if (it.skipped) return `${head} 未执行（前一条失败，stop_on_error 已停）`;
+      const size = it.size;
+      return `${head} ${it.ok ? "✓" : "✗"} 退出码 ${it.code} · ${it.ms}ms${size ? " · 输出 " + fmtChars(size) : ""}`;
+    });
+    if (r.error) verification.unshift(`--- 批处理自身输出 ---\n${trim(r.error, 500)}`);
+    // 先预留每条摘要和核验，再分配正文。小到只够放摘要时，仍保留全部执行状态。
+    const omitted = "（正文已省）";
+    let budget = totalMax - [title, ...summaries, ...verification].join("\n").length
+      - items.filter(it => it && !it.skipped && it.size).length * omitted.length;
+    const shown = new Map<number, string>();
+    const order = [...list.keys()].sort((a, b) => Number(codes[a] === 0) - Number(codes[b] === 0));
+    for (const i of order) {
+      const it = items[i];
+      if (!it || it.skipped || !it.size) continue;
+      const body = [it.out && "--- stdout ---\n" + it.out, it.err && "--- stderr ---\n" + it.err].filter(Boolean).join("\n");
+      const take = Math.min(itemMax, budget + omitted.length - 1);
+      if (!body || (take < 64 && body.length > take)) {
+        summaries[i] += omitted;
         continue;
       }
-      const shown = take < body.length
-        ? trim(body, take) + "\n（本条的完整输出超出总预算，中段已省）"
-        : body;
-      lines.push(`${head} ${mark} ${exitText}${msText} · 输出 ${fmtChars(body.length)}${take < body.length ? "（已截）" : ""}`);
-      lines.push(shown);
+      const text = trim(body, take);
+      shown.set(i, text);
+      // 头尾截断留下的空隙属于本条，不能在失败正文未放完时再给成功项。
+      budget -= Math.min(body.length, take) + 1 - omitted.length;
     }
-    if (cutOff) lines.push(`（整批输出到 ${fmtChars(Number(cfg.batch_output_chars) || 60_000)} 字上限，后面 ${cutOff} 条只给了摘要行）`);
-    if (trimmedCount) lines.push(`（有 ${trimmedCount} 条命令的输出被截短，保留头尾）`);
-
-    if (r.stderr.trim()) lines.push(`--- 批处理自身输出 ---\n${trim(r.stderr, 500)}`);
-    lines.push(...(await verifySection(planned, baselines, sink)));
-
-    meta.ok = list.every((_, i) => itemPassed(items[i]));
-    meta.exit_code = list.length === 1 ? exitCodes[0] : null;
-    meta.exit_codes = exitCodes;
-    return lines.join("\n");
+    const lines = [title];
+    summaries.forEach((summary, i) => {
+      lines.push(summary);
+      if (shown.has(i)) lines.push(shown.get(i)!);
+    });
+    return [...lines, ...verification].join("\n");
   };
 
   const runHands = async (args: any, session: any, sink: any[] = [], meta?: RunMeta) => {
-    if (Array.isArray(args?.commands)) return await runHandsBatch(args, session, sink, meta ?? { ok: false, exit_code: null });
-    const command = String(args?.command ?? "").trim();
+    if (args?.cwd !== undefined && typeof args.cwd !== "string") throw new Error("cwd 必须是字符串");
+    if (args?.timeout_ms !== undefined && !Number.isFinite(args.timeout_ms)) throw new Error("timeout_ms 必须是数字");
+    if (args?.commands !== undefined) return await runHandsBatch(args, session, sink, meta ?? { ok: false, exit_code: null });
+    if (typeof args?.command !== "string") throw new Error("command 必须是字符串（或用 commands 给一批）");
+    const command = args.command.trim();
     if (!command) throw new Error("command 不能为空（或用 commands 给一批）");
     const lowered = command.toLowerCase();
     const blocked = cfg.deny_patterns.find((p: string) => lowered.includes(String(p).toLowerCase()));
@@ -881,7 +880,7 @@ export async function apply(ctx: Context) {
           : "调用提示：这条命令里嵌了 powershell -Command，双引号内的 $ 会被外层先展开。结果对不上就改成直接写 PowerShell 脚本。",
       );
     }
-    const verifyLines = await verifySection(planned, baselines, sink);
+    const verifyLines = await verifySection(planned, baselines, sink, meta);
     head.push(...verifyLines);
 
     const text = [
@@ -891,10 +890,8 @@ export async function apply(ctx: Context) {
     ].filter(Boolean).join("\n");
 
     if (meta) {
-      meta.ok = r.code === 0;
+      meta.ok = r.code === 0 && !meta.verified?.failed;
       meta.exit_code = r.code;
-      const v = /已验证变化 (\d+)，已满足无变化 (\d+)，验证失败 (\d+)/.exec(verifyLines.join("\n"));
-      if (v) meta.verified = { changed: Number(v[1]), unchanged: Number(v[2]), failed: Number(v[3]) };
     }
     return text;
   };
@@ -907,7 +904,7 @@ export async function apply(ctx: Context) {
       "调用外部程序（node、git 等）照常写；不要再包一层 powershell -Command。" +
       "改文件时用 verify_files 声明预期内容，命令跑完会回读核验并逐文件报告。" +
       "多条命令用 commands 数组（与 command 二选一）：一个 PowerShell 进程里按顺序跑，每条各自的退出码与输出，整批只起一次进程（省掉每条约 1.7 秒的启动）。" +
-      "每条在自己的 runspace 里跑：exit 只结束那一条；语法错误不崩整批。exit N 这类「已退出」拿不到退出码（显示 已 exit）。",
+      "每条在自己的 runspace 里跑：exit 只结束那一条；语法错误不崩整批。exit N 返回对应退出码。整批共享超时，文件核验以整批结束时为准。",
     schema: {
       type: "object",
       properties: {
@@ -951,8 +948,8 @@ export async function apply(ctx: Context) {
   // 命令正文走临时输出：只当轮可见，长期记忆里只留一条极简回执。
   // 正文动辄几十 KB，一旦入档就会在之后每一轮被重发，上下文成倍膨胀。
   // 宿主要求临时工具必须返回 { content, receipt }，且 receipt 必须是有界 JSON。
-  const transientCapable = typeof (ctx.tools as any).registerTransient === "function";
-  const transientOn = cfg.transient_output !== false && transientCapable;
+  const registeredTransient = cfg.transient_output !== false;
+  const transientOn = registeredTransient && transientCapable;
 
   const runTransient: any = {
     ...runTool,
@@ -964,7 +961,10 @@ export async function apply(ctx: Context) {
       const evidenceList: any[] = [];
       let text: string;
       let ok = true;
-      const meta: RunMeta = { ok: true, exit_code: 0 };
+      const meta: RunMeta = { ok: false, exit_code: null };
+      // 预检拒绝时也保留位置。异常大数组不扩写成超过宿主 64 KiB 上限的回执。
+      if (Array.isArray(args?.commands) && args.commands.length <= 10_000)
+        meta.exit_codes = Array(args.commands.length).fill(null);
       try {
         text = await runHands(args, session, evidenceList, meta);
         ok = meta.ok;
@@ -982,20 +982,26 @@ export async function apply(ctx: Context) {
         ...(meta.exit_codes ? { exit_codes: meta.exit_codes } : {}),
         ...(batch
           ? { command_count: args.commands.length }
-          : { command_head: String(args?.command ?? "").replace(/\s+/g, " ").slice(0, 120) }),
+          : { command_head: typeof args?.command === "string" ? args.command.replace(/\s+/g, " ").slice(0, 120) : "" }),
         output_chars: text.length,
         ms: Date.now() - started,
       };
-      const cwd = String(args?.cwd ?? "").trim();
+      const cwd = typeof args?.cwd === "string" ? args.cwd.trim() : "";
       if (cwd) receipt.cwd = cwd.slice(0, 200);
       if (meta.verified) receipt.verified = meta.verified;
-      if (evidenceList.length) receipt.evidence = evidenceList.slice(0, 32);
+      if (evidenceList.length) {
+        receipt.evidence = evidenceList;
+        while (Buffer.byteLength(JSON.stringify(receipt)) > 65536 && receipt.evidence.length) {
+          receipt.evidence.pop();
+          receipt.evidence_truncated = true;
+        }
+      }
       return { content: text, receipt };
     },
   };
 
   if (transientOn) ctx.tools.registerTransient(runTransient);
-  else ctx.tools.register(runTool);
+  else if (!registeredTransient) ctx.tools.register(runTool);
 
   const runNodeScript = async (args: any, session: any, sink: any[] = []) => {
     const script = String(args?.script ?? "");
@@ -1109,7 +1115,7 @@ export async function apply(ctx: Context) {
   };
 
   if (transientOn) ctx.tools.registerTransient(nodeTransient);
-  else ctx.tools.register(nodeTool);
+  else if (!registeredTransient) ctx.tools.register(nodeTool);
 
   // ── 设置页（/plugins/hands/）：读 cfg，存走 /plugins/hands/save ─────────
   const clampInt = (v: any, lo: number, hi: number, fallback: number) => {
@@ -1118,59 +1124,109 @@ export async function apply(ctx: Context) {
     return Math.min(hi, Math.max(lo, Math.round(n)));
   };
 
+  let saving = false;
+  let releasePending: (() => void) | undefined;
   const pageCfg = () => ({
     roots: Array.isArray(cfg.roots) ? cfg.roots.map(String) : [],
+    sandbox_mode: sandboxModeOf(cfg.roots),
     timeout_ms: cfg.timeout_ms, max_output_chars: cfg.max_output_chars,
     batch_output_chars: cfg.batch_output_chars ?? DEFAULTS.batch_output_chars,
     max_batch: cfg.max_batch ?? DEFAULTS.max_batch,
     backup_keep_days: cfg.backup_keep_days,
     transient_output: cfg.transient_output !== false,
-    transientCapable: typeof (ctx.tools as any).registerTransient === "function",
+    transientCapable, registeredTransient,
     deny_patterns: Array.isArray(cfg.deny_patterns) ? cfg.deny_patterns.map(String) : [],
   });
 
-  if (ctx.web && typeof (ctx.web as any).page === "function") {
-  ctx.web.page("/plugins/hands/", async (_req: any, res: any) => {
-    try {
-      const html = renderHandsPage(pageCfg());
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(html);
-    } catch (error: any) {
-      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(`手 设置页渲染失败：${String(error?.message ?? error)}`);
-    }
-  }, { title: "手", navigation: true });
+  if (typeof ctx.web?.page === "function" && typeof ctx.web.api === "function") {
+    ctx.web.page("/plugins/hands/", async (_req: any, res: any) => {
+      try {
+        const html = renderHandsPage(pageCfg());
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(html);
+      } catch (error: any) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(`手 设置页渲染失败：${String(error?.message ?? error)}`);
+      }
+    }, { title: "手", navigation: true, settings: true });
 
-  ctx.web.api("/plugins/hands/save", async (req: any, res: any) => {
-    const reply = (code: number, body: any) => {
-      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(body));
-    };
-    try {
-      const chunks: Buffer[] = [];
-      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      const body = raw ? JSON.parse(raw) : {};
-      if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("请求体必须是 JSON 对象");
-      const next: Config = { ...cfg };
-      if (Array.isArray(body.roots)) next.roots = body.roots.map((v: any) => String(v).trim()).filter(Boolean);
-      if (Array.isArray(body.deny_patterns)) next.deny_patterns = body.deny_patterns.map((v: any) => String(v)).filter((v: string) => v.trim().length > 0);
-      if (body.timeout_ms !== undefined) next.timeout_ms = clampInt(body.timeout_ms, 1000, 600_000, cfg.timeout_ms);
-      if (body.max_output_chars !== undefined) next.max_output_chars = clampInt(body.max_output_chars, 500, 200_000, cfg.max_output_chars);
-      if (body.max_batch !== undefined) next.max_batch = clampInt(body.max_batch, 1, 500, DEFAULTS.max_batch);
-      if (body.batch_output_chars !== undefined) next.batch_output_chars = clampInt(body.batch_output_chars, 2000, 400_000, DEFAULTS.batch_output_chars);
-      if (body.backup_keep_days !== undefined) next.backup_keep_days = clampInt(body.backup_keep_days, 1, 365, cfg.backup_keep_days);
-      if (body.transient_output !== undefined) next.transient_output = body.transient_output !== false;
-      const needsReload = (next.transient_output !== false) !== (cfg.transient_output !== false);
-      await ctx.config.save("config.json", next);
-      cfg = next;
-      recomputeRoots();
-      recomputeBase();
-      reply(200, { ok: true, config: pageCfg(), needsReload,
-        note: needsReload ? "transient 开关改了，reload hands 才生效。" : "" });
-    } catch (error: any) {
-      reply(400, { ok: false, error: String(error?.message ?? error) });
-    }
-  });
+    ctx.web.api("/plugins/hands/save", async (req: any, res: any) => {
+      const reply = (code: number, body: any) => {
+        res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(body));
+      };
+      try {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        for await (const c of req) {
+          const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          bytes += chunk.length;
+          if (bytes > 65536) return reply(413, { ok: false, error: "设置请求超过 64 KiB" });
+          chunks.push(chunk);
+        }
+        const body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("请求体必须是 JSON 对象");
+        if (saving) return reply(409, { ok: false, error: "正在保存，请稍后再试" });
+        const next = { ...cfg };
+        if (body.sandbox_mode === "any") body.roots = ["*"];
+        else if (body.sandbox_mode === "workdir") body.roots = [];
+        else if (body.sandbox_mode === "roots") {
+          const r = Array.isArray(body.roots) ? body.roots.map((v: any) => String(v).trim()).filter(Boolean) : [];
+          if (!r.length) throw new Error("\u201c指定目录\u201d档至少要填一条路径（要放行整个盘请选「不限」）");
+          body.roots = r;
+        }
+        const ranges = {
+          max_batch: [1, 500], timeout_ms: [1000, 600_000], max_output_chars: [500, 200_000],
+          batch_output_chars: [2000, 400_000], backup_keep_days: [1, 365],
+        };
+        const fields = Object.keys(body).filter(k => k !== "confirm_unrestricted" && k !== "sandbox_mode");
+        if (!fields.length) throw new Error("没有可保存的设置");
+        for (const key of fields) {
+          const value = body[key];
+          if (key === "roots" || key === "deny_patterns") {
+            if (!Array.isArray(value) || value.some(v => typeof v !== "string" || !v.trim() || /[\r\n\0]/.test(v)))
+              throw new Error(`${key} 必须是非空字符串组成的数组`);
+            if (key === "deny_patterns") {
+              next.deny_patterns = value; // 保留 "format " 等模式末尾的空格
+            } else {
+              const paths = value.map((v: string) => v.trim());
+              const unlimited = paths.some(isUnrestricted);
+              if (unlimited && !roots.some(isUnrestricted) && body.confirm_unrestricted !== true)
+                throw new Error("不限根目录需要明确确认");
+              if (paths.some(p => !isUnrestricted(p) && (!isAbsolute(p) || /[*?]/.test(p))))
+                throw new Error("请填写绝对路径，不支持路径通配符");
+              next.roots = paths;
+            }
+          } else if (key === "transient_output") {
+            if (typeof value !== "boolean") throw new Error("transient_output 必须是布尔值");
+            next.transient_output = value;
+          } else if (Object.hasOwn(ranges, key)) {
+            const field = key as keyof typeof ranges;
+            const [min, max] = ranges[field];
+            if (!Number.isSafeInteger(value) || value < min || value > max)
+              throw new Error(`${field} 必须是 ${min}–${max} 的整数`);
+            next[field] = value;
+          } else throw new Error(`未知设置 ${key}`);
+        }
+        const needsReload = next.transient_output !== registeredTransient;
+        // 工具签名包含注册方式。待重载期间用公开 effect 保持旧实例常驻，避免唤醒时签名漂移。
+        saving = true;
+        try {
+          if (needsReload && !releasePending)
+            releasePending = ctx.effect(() => () => { releasePending = undefined; });
+          await ctx.config.save("config.json", next);
+          cfg = next;
+          recomputeRoots();
+          recomputeBase();
+        } finally {
+          saving = false;
+          if (cfg.transient_output === registeredTransient) releasePending?.();
+        }
+        reply(200, { ok: true, config: pageCfg(), needsReload,
+          note: needsReload ? "输出模式待重载，当前实例保持原注册方式。" : "" });
+      } catch (error: any) {
+        reply(400, { ok: false, error: String(error?.message ?? error) });
+      }
+    });
   }
 }
