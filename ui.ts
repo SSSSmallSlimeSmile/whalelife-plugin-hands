@@ -45,7 +45,7 @@ export function renderHandsPage(cfg: HandsPageCfg): string {
 <link rel="stylesheet" href="/ui/plugin-base.css">
 <script src="/ui/plugin-theme.js"></script>
 <style>
-.hands-page{padding:16px 18px 40px;max-width:900px;overflow-wrap:anywhere;box-sizing:border-box;min-height:100dvh}
+.hands-page{overflow-wrap:anywhere;box-sizing:border-box;padding-bottom:36px}
 .hands-page h2{margin:0 0 4px;font-size:18px}
 .hands-page .lead{color:var(--wl-muted-fg,#666674);font-size:13px;margin:0 0 16px}
 .hands-page .panel{margin-bottom:14px}
@@ -77,8 +77,7 @@ export function renderHandsPage(cfg: HandsPageCfg): string {
 @media(max-width:640px){.hands-page{padding:12px}.hands-page .row>div{flex-basis:100%}}
 @media(pointer:coarse){.hands-page input,.hands-page button{min-height:44px}}
 </style></head><body>
-<div class="wl-page hands-page">
-<h2>手 · 设置</h2>
+<div class="wl-page wl-page-wide hands-page">
 <p class="lead">这个插件是高权限的：读写允许目录里的任何文件、跑本机命令。下面的字段改完点「保存」就生效（transient 开关除外，见说明）。</p>
 <form id="hands-form">
 <section class="wl-card panel">
@@ -89,7 +88,7 @@ export function renderHandsPage(cfg: HandsPageCfg): string {
   <div id="roots_box"${mode === "roots" ? "" : ' class="sc-dim"'}>
     <label for="roots">允许操作的根目录（一行一条）</label>
     <div class="warn">⚠ 这等于把那些盘交给「手」：写权限也在里面。留空 = 回落到宿主自己的工作目录；单独的 <code>*</code>、<code>/</code> 或 <code>\\</code> 都会解除整份列表的限制。保存前请确认。</div>
-    <textarea id="roots" name="roots" placeholder="例如 D:\\我的工作区">${esc(roots)}</textarea>
+    <textarea class="wl-textarea" id="roots" name="roots" placeholder="例如 D:\\我的工作区">${esc(roots)}</textarea>
     <div class="hint">每行一条绝对路径。这里只约束本插件自己检查的路径参数；PowerShell / node 命令本身能到哪儿，不受这个列表限制。</div>
   </div>
 </section>
@@ -98,12 +97,12 @@ export function renderHandsPage(cfg: HandsPageCfg): string {
     <div>
       <label for="timeout_ms">命令超时（毫秒）</label>
       <div class="hint">单条命令，或一批命令的整批上限。范围 1000–600000。</div>
-      <input required type="number" id="timeout_ms" name="timeout_ms" min="1000" max="600000" value="${esc(cfg.timeout_ms)}">
+      <input required class="wl-input" type="number" id="timeout_ms" name="timeout_ms" min="1000" max="600000" value="${esc(cfg.timeout_ms)}">
     </div>
     <div>
       <label for="max_output_chars">单条输出上限（字符）</label>
       <div class="hint">超限时保留头尾，省略中段。默认 20000。</div>
-      <input required type="number" id="max_output_chars" name="max_output_chars" min="500" max="200000" value="${esc(cfg.max_output_chars)}">
+      <input required class="wl-input" type="number" id="max_output_chars" name="max_output_chars" min="500" max="200000" value="${esc(cfg.max_output_chars)}">
     </div>
   </div>
 </section>
@@ -112,24 +111,24 @@ export function renderHandsPage(cfg: HandsPageCfg): string {
     <div>
       <label for="max_batch">一批命令最多几条</label>
       <div class="hint">hands_run 的 commands 数组上限，1–500，默认 200。</div>
-      <input required type="number" id="max_batch" name="max_batch" min="1" max="500" value="${esc(cfg.max_batch)}">
+      <input required class="wl-input" type="number" id="max_batch" name="max_batch" min="1" max="500" value="${esc(cfg.max_batch)}">
     </div>
     <div>
       <label for="batch_output_chars">整批输出预算（字符）</label>
       <div class="hint">默认 60000。先留摘要和核验，剩余字数优先给失败命令。仅摘要和核验就超限时仍完整保留。</div>
-      <input required type="number" id="batch_output_chars" name="batch_output_chars" min="2000" max="400000" value="${esc(cfg.batch_output_chars)}">
+      <input required class="wl-input" type="number" id="batch_output_chars" name="batch_output_chars" min="2000" max="400000" value="${esc(cfg.batch_output_chars)}">
     </div>
   </div>
 </section>
 <section class="wl-card panel">
   <label for="deny_patterns">禁止项（一行一条，命中就整批 / 整条拒绝）</label>
-  <textarea id="deny_patterns" name="deny_patterns">${esc(deny)}</textarea>
+  <textarea class="wl-textarea" id="deny_patterns" name="deny_patterns">${esc(deny)}</textarea>
   <div class="hint">大小写不敏感的子串匹配，保留行首和行尾空格。默认拦 format / diskpart / reg delete / shutdown 之类。</div>
   <div class="row" style="margin-top:12px">
     <div>
       <label for="backup_keep_days">覆盖前副本保留天数</label>
       <div class="hint">hands_write 覆盖已有文件前会在 data/backups 留一份。默认 30。</div>
-      <input required type="number" id="backup_keep_days" name="backup_keep_days" min="1" max="365" value="${esc(cfg.backup_keep_days)}">
+      <input required class="wl-input" type="number" id="backup_keep_days" name="backup_keep_days" min="1" max="365" value="${esc(cfg.backup_keep_days)}">
     </div>
   </div>
 </section>
