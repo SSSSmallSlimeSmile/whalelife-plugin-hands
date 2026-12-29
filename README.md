@@ -18,6 +18,7 @@
 ├── batch-wrapper.ps1    # 批处理用的 PowerShell 包装脚本
 ├── README.md
 ├── LICENSE
+├── bin/tsc.cmd          # 开发用：调宿主 tsc 做检查（可不带）
 └── data/                # 首次运行自动创建（config.json、backups/）
 ```
 
@@ -25,7 +26,7 @@
 
 `docs/使用手.md` 是给人看的用法说明，`test/` 是五份自测脚本——都在仓库里，不随包发。
 
-环境：Windows。`hands_run` 走 PowerShell 7 的 `pwsh.exe`（先看 MSI 固定路径，找不到交给 PATH），启动失败（ENOENT / EACCES / EPERM）自动回退 `powershell.exe` 重跑一次。`启动WhaleLife.bat` 里设了 `HANDS_SHELL=pwsh`，固定走 7，不再自动回退——pwsh 起不来时 `hands_run` 直接失败并说明原因；删掉那行或改成 `HANDS_SHELL=powershell` 可恢复回退。其余工具跨平台；插件 API `1.x`；`depends` 为空。
+环境：Windows。`hands_run` 走 PowerShell 7 的 `pwsh.exe`（先看 MSI 固定路径，找不到交给 PATH），启动失败（ENOENT / EACCES / EPERM）自动回退 `powershell.exe` 重跑一次。想固定用哪一个，设环境变量 `HANDS_SHELL`：`pwsh` 固定走 7（不再回退，起不来时 `hands_run` 直接失败并说明原因）、`powershell` 固定走 5.1。其余工具跨平台；插件 API `1.x`；`depends` 为空。
 
 ## 配置
 
@@ -54,7 +55,7 @@
 | `transient_output` | `true` | 命令输出只当轮可见，长期记忆只留极简回执 |
 | `max_batch` | `200` | `hands_run` 一次 `commands[]` 最多几条（1–500） |
 | `batch_output_chars` | `60000` | 批处理整批输出预算（2000–400000）；失败的输出优先保留 |
-| `deny_patterns` | 见源码 | 命中即拒的命令片段，如 `format `、`diskpart`、`reg delete` |
+| `deny_patterns` | 13 条（见源码） | 命中即拒的命令片段，如格式化、删分区、改引导、改权限、关机等 |
 
 写进去的键覆盖默认值，没写的沿用默认。
 
@@ -64,9 +65,9 @@
 |---|---|---|
 | `hands_list` | 列目录，`depth` 上限 3；超过按 3 处理并在末尾标注 | safe |
 | `hands_read` | 按行读文本；头部写「第 a–b 行，共 N 行」，越界报错，空文件与不存在分开报 | safe |
-| `hands_write` | 写或追加文本，自动建父目录；覆盖前留副本，可带 `expected_sha256` 比对 | ask |
-| `hands_run` | 跑 PowerShell 脚本，可带 `verify_files` 写后核验；传 `commands[]` 一次跑一批，逐条给退出码；输出只当轮可见 | 危险 |
-| `hands_node` | 跑 node 脚本（`.mjs`，可用 `import` 与顶层 `await`）；可带 `verify_files`；输出只当轮可见 | 危险 |
+| `hands_write` | 写或追加文本，自动建父目录；覆盖前留副本，可带 `expected_sha256` 比对 | full |
+| `hands_run` | 跑 PowerShell 脚本，可带 `verify_files` 写后核验；传 `commands[]` 一次跑一批，逐条给退出码；输出只当轮可见 | full |
+| `hands_node` | 跑 node 脚本（`.mjs`，可用 `import` 与顶层 `await`）；可带 `verify_files`；输出只当轮可见 | full |
 
 `verify_files` 是「说写好了」的唯一凭据：命令跑完回读文件，逐条报哪个字面量在、哪个不在。没有这个回执，只能报「命令执行过，文件未验证」。
 
@@ -99,6 +100,10 @@ hands_run({
 **沙箱权限**是三档滑块：`只工作目录`（roots 留空）/ `指定目录`（自己列）/ `不限`（roots 写 `*`）。它不是操作系统沙箱——只是把「手」检查的路径参数限制在列出的目录里；PowerShell、node 真能到哪儿，这条路管不住。切到「不限」会弹一次确认，服务端也要求带 `confirm_unrestricted: true` 才认。
 
 **`transient_output` 改了要 reload hands 才生效**——工具注册方式变了，签名会对不上。保存后页面会提示待重载；这期间插件保持常驻，别让它睡过去再叫醒（签名漂移会被隔离）。
+
+## 休眠
+
+`plugin.yaml` 里写了 `hibernation: true`：闲置到全局阈值（默认 5 分钟）就释放进程；再调 `hands_run` / `hands_read` 或打开页面会自动唤醒。它不碰别的服务、也没有 `ctx.effect`，是能睡的那一档。唯一被按住常驻的是 `transient_output` 改了还没 reload 的那段时间（见上一节）。
 
 ## 边界
 
@@ -153,7 +158,7 @@ hands_run({
 
 ## 测试
 
-两份脚本不过宿主，直接加载插件本体：
+五份脚本不过宿主，直接加载插件本体：
 
 ```text
 node test/smoke.mjs       # 主体功能
