@@ -1039,6 +1039,7 @@ export async function apply(ctx: Context) {
       "处理文本的活优先用它：读文件、解 JSON、改源码、把某条命令的输出落成文件——node 默认 UTF-8、无 BOM，" +
       "不会碰到 PowerShell 那两层编码（控制台 GBK、写文件 UTF-16/GBK）。" +
       "相对路径以 cwd 为基准，受允许根目录约束；脚本内容也过一遍拒绝清单。" +
+      "写文件时用 verify_files 声明预期内容（要出现/消失的字面量），跑完会回读核验，并记入写入回执；不带就没有回执。" +
       "它只管内容，不管系统状态：查进程、看端口、抓窗口仍用 hands_run。",
     schema: {
       type: "object",
@@ -1086,13 +1087,14 @@ export async function apply(ctx: Context) {
       let ok = true;
       try {
         text = await runNodeScript(args, session, evidenceList);
-        ok = !/^退出码 [1-9]/.test(text);
       } catch (error: any) {
         text = `错误：${error?.message ?? String(error)}`;
         ok = false;
       }
       const exit = /^退出码 (-?\d+)/.exec(text);
       const verify = /已验证变化 (\d+)，已满足无变化 (\d+)，验证失败 (\d+)/.exec(text);
+      // ok 跟 hands_run 同一条口径：退出码 0 且文件核验没有失败项。拿不到退出码（异常文本）就是 false。
+      if (exit) ok = Number(exit[1]) === 0 && !(verify && Number(verify[3]) > 0);
       const receipt: any = {
         tool: "hands_node",
         ok,
@@ -1109,6 +1111,13 @@ export async function apply(ctx: Context) {
           unchanged: Number(verify[2]),
           failed: Number(verify[3]),
         };
+      }
+      if (evidenceList.length) {
+        receipt.evidence = evidenceList;
+        while (Buffer.byteLength(JSON.stringify(receipt)) > 65536 && receipt.evidence.length) {
+          receipt.evidence.pop();
+          receipt.evidence_truncated = true;
+        }
       }
       return { content: text, receipt };
     },
