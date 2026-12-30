@@ -457,7 +457,8 @@ export async function apply(ctx: Context) {
     }
   };
 
-  type Planned = { abs: string; label: string; contains: string[]; absent: string[] };
+  type Planned = { abs: string; label: string; contains: string[]; absent: string[];
+    expectedSha256: string | null; createOnly: boolean };
 
   /** verify_files 的形状校验与路径解析。任何一条不合规都在执行命令之前抛错。 */
   const planVerify = (raw: any, cwd: string): Planned[] => {
@@ -481,13 +482,25 @@ export async function apply(ctx: Context) {
       };
       const contains = list(item.contains, "contains");
       const absent = list(item.absent, "absent");
-      if (!contains.length && !absent.length)
-        throw new Error(`${at} 至少要有一条 contains 或 absent 断言，否则核验没有意义`);
+      // 摘要断言、新建断言（口径借自官方 computer 的 expectedSha256 / createOnly）。
+      // 文本断言照顾不了的二进制或精确内容用 sha256 对；新建文件用 create_only。
+      let expectedSha256: string | null = null;
+      if (item.expected_sha256 !== undefined && item.expected_sha256 !== null) {
+        if (typeof item.expected_sha256 !== "string") throw new Error(`${at}.expected_sha256 必须是字符串`);
+        const hex = item.expected_sha256.trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(hex)) throw new Error(`${at}.expected_sha256 必须是 64 位十六进制 sha256`);
+        expectedSha256 = hex;
+      }
+      if (item.create_only !== undefined && typeof item.create_only !== "boolean")
+        throw new Error(`${at}.create_only 必须是布尔值`);
+      const createOnly = item.create_only === true;
+      if (!contains.length && !absent.length && !expectedSha256 && !createOnly)
+        throw new Error(`${at} 至少要有一条 contains / absent / expected_sha256 / create_only 断言，否则核验没有意义`);
       const abs = guard(isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath), "核验文件");
       const key = abs.toLowerCase();
       if (seen.has(key)) throw new Error(`verify_files 里有重复路径：${rawPath}`);
       seen.add(key);
-      return { abs, label: rawPath, contains, absent };
+      return { abs, label: rawPath, contains, absent, expectedSha256, createOnly };
     });
   };
 
@@ -508,6 +521,14 @@ export async function apply(ctx: Context) {
     if (!after.exists) {
       const reason = before.exists ? "核验时文件不存在（命令可能删掉了它）" : "核验时文件不存在";
       return { state: "failed", line: `验证失败 ${item.label}：${reason}`, detail: reason };
+    }
+    if (item.createOnly && before.exists) {
+      const reason = `create_only 要求这是新文件，但执行前它已存在（${before.bytes} 字节）`;
+      return { state: "failed", line: `验证失败 ${item.label}：${reason}`, detail: reason, after };
+    }
+    if (item.expectedSha256 && after.sha256 !== item.expectedSha256) {
+      const reason = `sha256 不符：实际 ${String(after.sha256).slice(0, 12)}…，期望 ${item.expectedSha256.slice(0, 12)}…`;
+      return { state: "failed", line: `验证失败 ${item.label}：${reason}`, detail: reason, after };
     }
     const missing = item.contains.filter((needle) => !after.text.includes(needle));
     const leaked = item.absent.filter((needle) => after.text.includes(needle));
@@ -530,7 +551,8 @@ export async function apply(ctx: Context) {
     if (verdict.state === "failed" || !verdict.after) {
       return { kind: "file_write", path: item.abs, read_back: "failed",
         verify: "failed", detail: verdict.detail ?? "断言未通过",
-        ...(verdict.after?.exists && item.contains.length + item.absent.length <= 8 &&
+        ...(verdict.after?.exists && item.contains.length + item.absent.length > 0 &&
+          item.contains.length + item.absent.length <= 8 &&
           [...item.contains, ...item.absent].every(value => value.length <= 160)
           ? { assertions: { contains: item.contains, absent: item.absent } } : {}) };
     }
@@ -742,7 +764,9 @@ export async function apply(ctx: Context) {
     }
     if (meta) meta.verified = counts;
     const head = `--- 文件核验 --- 已验证变化 ${counts.changed}，已满足无变化 ${counts.unchanged}，验证失败 ${counts.failed}`;
-    return counts.failed ? [head, ...lines, "文件核验未通过：这次不能算全部完成。"] : [head, ...lines];
+    return counts.failed
+      ? [head, ...lines, "文件核验未通过：这次不能算全部完成。目标文件可能已经变了——先读取核对再决定，不要自动重试同一条。"]
+      : [head, ...lines];
   }
 
   type RunMeta = {
@@ -903,6 +927,7 @@ export async function apply(ctx: Context) {
       "脚本先落成临时 .ps1 再以 -File 执行，双引号里的 $ 不会被外层展开；直接写 PowerShell 脚本，如 \"$value = 42; Write-Output $value\"。" +
       "调用外部程序（node、git 等）照常写；不要再包一层 powershell -Command。" +
       "改文件时用 verify_files 声明预期内容，命令跑完会回读核验并逐文件报告。" +
+      "「已满足无变化」表示内容原本就相同、这次没改写，不要报成改了文件；核验失败时文件可能已动过，先读取核对再决定，不要自动重试同一条。" +
       "多条命令用 commands 数组（与 command 二选一）：一个 PowerShell 进程里按顺序跑，每条各自的退出码与输出，整批只起一次进程（省掉每条约 1.7 秒的启动）。" +
       "每条在自己的 runspace 里跑：exit 只结束那一条；语法错误不崩整批。exit N 返回对应退出码。整批共享超时，文件核验以整批结束时为准。",
     schema: {
@@ -920,7 +945,7 @@ export async function apply(ctx: Context) {
         verify_files: {
           type: "array",
           description:
-            "写后核验：声明这次命令应该改动哪些文件，以及必须出现/必须消失的字面量。最多 10 个，" +
+            "写后核验：声明这次命令应该改动哪些文件——必须出现或消失的字面量，或 expected_sha256，或 create_only。最多 10 个，" +
             "相对路径以 cwd 为基准。省略时只报告命令执行结果，不验证文件。",
           items: {
             type: "object",
@@ -928,6 +953,8 @@ export async function apply(ctx: Context) {
               path: { type: "string", description: "文件路径" },
               contains: { type: "array", items: { type: "string" }, description: "写后必须出现的字面量" },
               absent: { type: "array", items: { type: "string" }, description: "写后必须消失的字面量" },
+              expected_sha256: { type: "string", description: "写后文件的 sha256 必须等于它（64 位十六进制）。二进制文件或要精确核验内容时用它" },
+              create_only: { type: "boolean", description: "true 表示这是新建文件：执行前不该存在，执行后必须存在" },
             },
             required: ["path"],
           },
@@ -1040,6 +1067,7 @@ export async function apply(ctx: Context) {
       "不会碰到 PowerShell 那两层编码（控制台 GBK、写文件 UTF-16/GBK）。" +
       "相对路径以 cwd 为基准，受允许根目录约束；脚本内容也过一遍拒绝清单。" +
       "写文件时用 verify_files 声明预期内容（要出现/消失的字面量），跑完会回读核验，并记入写入回执；不带就没有回执。" +
+      "「已满足无变化」表示内容原本就相同、这次没改写，不要报成改了文件；核验失败时文件可能已动过，先读取核对再决定，不要自动重试同一条。" +
       "它只管内容，不管系统状态：查进程、看端口、抓窗口仍用 hands_run。",
     schema: {
       type: "object",
@@ -1050,13 +1078,15 @@ export async function apply(ctx: Context) {
         verify_files: {
           type: "array",
           description:
-            "写后核验（与 hands_run 同形）：声明这次应该改动哪些文件，以及必须出现/必须消失的字面量。最多 10 个，相对路径以 cwd 为基准。",
+            "写后核验（与 hands_run 同形）：声明这次应该改动哪些文件——必须出现或消失的字面量，或 expected_sha256，或 create_only。最多 10 个，相对路径以 cwd 为基准。",
           items: {
             type: "object",
             properties: {
               path: { type: "string", description: "文件路径" },
               contains: { type: "array", items: { type: "string" }, description: "写后必须出现的字面量" },
               absent: { type: "array", items: { type: "string" }, description: "写后必须消失的字面量" },
+              expected_sha256: { type: "string", description: "写后文件的 sha256 必须等于它（64 位十六进制）。二进制文件或要精确核验内容时用它" },
+              create_only: { type: "boolean", description: "true 表示这是新建文件：执行前不该存在，执行后必须存在" },
             },
             required: ["path"],
           },
