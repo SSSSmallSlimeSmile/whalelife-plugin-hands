@@ -1,4 +1,4 @@
-# 手（hands）
+# <img src="./kan.png" width="64" height="64" align="middle" alt="勘"> 手（hands）
 
 给 WhaleLife 装的一双手：列目录、读文件、写文件、跑本机命令、跑 node 脚本。
 
